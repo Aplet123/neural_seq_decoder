@@ -1,9 +1,9 @@
 
-modelName = 'speechBaseline4'
+modelName = 'test_model'
 
 args = {}
-args['outputDir'] = '/oak/stanford/groups/henderj/stfan/logs/speech_logs/' + modelName
-args['datasetPath'] = '/oak/stanford/groups/henderj/fwillett/speech/ptDecoder_ctc'
+args['outputDir'] = '/scratch/aplet/output_' + modelName
+args['datasetPath'] = '/scratch/aplet/parsed_data'
 args['seqLen'] = 150
 args['maxTimeSeriesLen'] = 1200
 args['batchSize'] = 64

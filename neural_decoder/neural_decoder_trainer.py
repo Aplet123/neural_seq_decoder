@@ -10,6 +10,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from .model import GRUDecoder
+from .model import ARDecoder
 from .dataset import SpeechDataset
 
 
@@ -69,7 +70,22 @@ def trainModel(args):
         args["batchSize"],
     )
 
-    model = GRUDecoder(
+    # model = GRUDecoder(
+    #     neural_dim=args["nInputFeatures"],
+    #     n_classes=args["nClasses"],
+    #     hidden_dim=args["nUnits"],
+    #     layer_dim=args["nLayers"],
+    #     nDays=len(loadedData["train"]),
+    #     dropout=args["dropout"],
+    #     device=device,
+    #     strideLen=args["strideLen"],
+    #     kernelLen=args["kernelLen"],
+    #     gaussianSmoothWidth=args["gaussianSmoothWidth"],
+    #     bidirectional=args["bidirectional"],
+    # ).to(device)
+
+    # loss_ctc = torch.nn.CTCLoss(blank=0, reduction="mean", zero_infinity=True)
+    model = ARDecoder(
         neural_dim=args["nInputFeatures"],
         n_classes=args["nClasses"],
         hidden_dim=args["nUnits"],
@@ -82,8 +98,8 @@ def trainModel(args):
         gaussianSmoothWidth=args["gaussianSmoothWidth"],
         bidirectional=args["bidirectional"],
     ).to(device)
+    loss_ce = torch.nn.CrossEntropyLoss(ignore_index=0)
 
-    loss_ctc = torch.nn.CTCLoss(blank=0, reduction="mean", zero_infinity=True)
     optimizer = torch.optim.Adam(
         model.parameters(),
         lr=args["lrStart"],
@@ -125,15 +141,24 @@ def trainModel(args):
             )
 
         # Compute prediction error
-        pred = model.forward(X, dayIdx)
+        # pred = model.forward(X, dayIdx)
 
-        loss = loss_ctc(
-            torch.permute(pred.log_softmax(2), [1, 0, 2]),
-            y,
-            ((X_len - model.kernelLen) / model.strideLen).to(torch.int32),
-            y_len,
+        # loss = loss_ctc(
+        #     torch.permute(pred.log_softmax(2), [1, 0, 2]),
+        #     y,
+        #     ((X_len - model.kernelLen) / model.strideLen).to(torch.int32),
+        #     y_len,
+        # )
+        # loss = torch.sum(loss)
+        tgt_in = y[:, :-1]
+        tgt_out = y[:, 1:]
+
+        logits = model.forward(X, dayIdx, tgt_in)
+        B, T_dec, V = logits.shape
+        loss = loss_ce(
+            logits.reshape(B * T_dec, V),
+            tgt_out.reshape(B * T_dec).long(),
         )
-        loss = torch.sum(loss)
 
         # Backpropagation
         optimizer.zero_grad()
@@ -159,31 +184,54 @@ def trainModel(args):
                         testDayIdx.to(device),
                     )
 
-                    pred = model.forward(X, testDayIdx)
-                    loss = loss_ctc(
-                        torch.permute(pred.log_softmax(2), [1, 0, 2]),
-                        y,
-                        ((X_len - model.kernelLen) / model.strideLen).to(torch.int32),
-                        y_len,
+                    # pred = model.forward(X, testDayIdx)
+                    # loss = loss_ctc(
+                    #     torch.permute(pred.log_softmax(2), [1, 0, 2]),
+                    #     y,
+                    #     ((X_len - model.kernelLen) / model.strideLen).to(torch.int32),
+                    #     y_len,
+                    # )
+                    # loss = torch.sum(loss)
+                    # allLoss.append(loss.cpu().detach().numpy())
+
+                    # adjustedLens = ((X_len - model.kernelLen) / model.strideLen).to(
+                    #     torch.int32
+                    # )
+                    # for iterIdx in range(pred.shape[0]):
+                    #     decodedSeq = torch.argmax(
+                    #         torch.tensor(pred[iterIdx, 0 : adjustedLens[iterIdx], :]),
+                    #         dim=-1,
+                    #     )  # [num_seq,]
+                    #     decodedSeq = torch.unique_consecutive(decodedSeq, dim=-1)
+                    #     decodedSeq = decodedSeq.cpu().detach().numpy()
+                    #     decodedSeq = np.array([i for i in decodedSeq if i != 0])
+
+                    #     trueSeq = np.array(
+                    #         y[iterIdx][0 : y_len[iterIdx]].cpu().detach()
+                    #     )
+                    tgt_in = y[:, :-1]
+                    tgt_out = y[:, 1:]
+
+                    logits = model.forward(X, testDayIdx, tgt_in)
+                    B, T_dec, V = logits.shape
+                    loss = loss_ce(
+                        logits.reshape(B * T_dec, V),
+                        tgt_out.reshape(B * T_dec).long(),
                     )
-                    loss = torch.sum(loss)
                     allLoss.append(loss.cpu().detach().numpy())
 
-                    adjustedLens = ((X_len - model.kernelLen) / model.strideLen).to(
-                        torch.int32
-                    )
-                    for iterIdx in range(pred.shape[0]):
+                    for iterIdx in range(logits.shape[0]):
                         decodedSeq = torch.argmax(
-                            torch.tensor(pred[iterIdx, 0 : adjustedLens[iterIdx], :]),
+                            logits[iterIdx, : y_len[iterIdx] - 1, :],
                             dim=-1,
-                        )  # [num_seq,]
-                        decodedSeq = torch.unique_consecutive(decodedSeq, dim=-1)
+                        )
                         decodedSeq = decodedSeq.cpu().detach().numpy()
                         decodedSeq = np.array([i for i in decodedSeq if i != 0])
 
                         trueSeq = np.array(
                             y[iterIdx][0 : y_len[iterIdx]].cpu().detach()
                         )
+
 
                         matcher = SequenceMatcher(
                             a=trueSeq.tolist(), b=decodedSeq.tolist()
@@ -196,7 +244,7 @@ def trainModel(args):
 
                 endTime = time.time()
                 print(
-                    f"batch {batch}, ctc loss: {avgDayLoss:>7f}, cer: {cer:>7f}, time/batch: {(endTime - startTime)/100:>7.3f}"
+                    f"batch {batch}, ce loss: {avgDayLoss:>7f}, cer: {cer:>7f}, time/batch: {(endTime - startTime)/100:>7.3f}"
                 )
                 startTime = time.time()
 
@@ -218,7 +266,20 @@ def loadModel(modelDir, nInputLayers=24, device="cuda"):
     with open(modelDir + "/args", "rb") as handle:
         args = pickle.load(handle)
 
-    model = GRUDecoder(
+    # model = GRUDecoder(
+    #     neural_dim=args["nInputFeatures"],
+    #     n_classes=args["nClasses"],
+    #     hidden_dim=args["nUnits"],
+    #     layer_dim=args["nLayers"],
+    #     nDays=nInputLayers,
+    #     dropout=args["dropout"],
+    #     device=device,
+    #     strideLen=args["strideLen"],
+    #     kernelLen=args["kernelLen"],
+    #     gaussianSmoothWidth=args["gaussianSmoothWidth"],
+    #     bidirectional=args["bidirectional"],
+    # ).to(device)
+    model = ARDecoder(
         neural_dim=args["nInputFeatures"],
         n_classes=args["nClasses"],
         hidden_dim=args["nUnits"],

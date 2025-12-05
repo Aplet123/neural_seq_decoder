@@ -13,6 +13,14 @@ from .model import GRUDecoder
 from .model import ARDecoder
 from .dataset import SpeechDataset
 
+def log_z_transform(neural_feats: torch.Tensor) -> torch.Tensor:
+    x = torch.sign(neural_feats) * torch.log1p(torch.abs(neural_feats))
+
+    mu = x.mean(dim=0, keepdim=True)
+    std = x.std(dim=0, keepdim=True) + 1e-6
+    x = (x - mu) / std
+
+    return x
 
 def getDatasetLoaders(
     datasetName,
@@ -34,8 +42,8 @@ def getDatasetLoaders(
             torch.stack(days),
         )
 
-    train_ds = SpeechDataset(loadedData["train"], transform=None)
-    test_ds = SpeechDataset(loadedData["test"])
+    train_ds = SpeechDataset(loadedData["train"], transform=log_z_transform)
+    test_ds = SpeechDataset(loadedData["test"], transform=log_z_transform)
 
     train_loader = DataLoader(
         train_ds,
@@ -96,7 +104,7 @@ def trainModel(args):
         strideLen=args["strideLen"],
         kernelLen=args["kernelLen"],
         gaussianSmoothWidth=args["gaussianSmoothWidth"],
-        bidirectional=args["bidirectional"],
+        nhead=args["nHeads"]
     ).to(device)
     loss_ce = torch.nn.CrossEntropyLoss(ignore_index=0)
 
@@ -106,6 +114,13 @@ def trainModel(args):
         betas=(0.9, 0.999),
         eps=0.1,
         weight_decay=args["l2_decay"],
+    )
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args["lrStart"],
+        betas=(0.9, 0.999),
+        eps=0.1,
+        weight_decay=args["l2_decay"]
     )
     scheduler = torch.optim.lr_scheduler.LinearLR(
         optimizer,
@@ -118,6 +133,7 @@ def trainModel(args):
     testLoss = []
     testCER = []
     startTime = time.time()
+    windowed_train_losses = []
     for batch in range(args["nBatch"]):
         model.train()
 
@@ -150,16 +166,21 @@ def trainModel(args):
         #     y_len,
         # )
         # loss = torch.sum(loss)
+        # AR start
         tgt_in = y[:, :-1]
         tgt_out = y[:, 1:]
 
-        logits = model.forward(X, dayIdx, tgt_in)
-        B, T_dec, V = logits.shape
+        ar_logits, _ = model.forward(X, dayIdx, tgt_in)   
+        B, T_dec, V = ar_logits.shape
+
         loss = loss_ce(
-            logits.reshape(B * T_dec, V),
+            ar_logits.reshape(B * T_dec, V),
             tgt_out.reshape(B * T_dec).long(),
         )
 
+        windowed_train_losses.append(loss.cpu().detach().numpy())
+        # AR end
+        #windowed_train_losses.append(loss.cpu().detach().numpy())
         # Backpropagation
         optimizer.zero_grad()
         loss.backward()
@@ -209,42 +230,63 @@ def trainModel(args):
                     #     trueSeq = np.array(
                     #         y[iterIdx][0 : y_len[iterIdx]].cpu().detach()
                     #     )
+                    # AR start
                     tgt_in = y[:, :-1]
                     tgt_out = y[:, 1:]
 
-                    logits = model.forward(X, testDayIdx, tgt_in)
-                    B, T_dec, V = logits.shape
-                    loss = loss_ce(
-                        logits.reshape(B * T_dec, V),
-                        tgt_out.reshape(B * T_dec).long(),
-                    )
-                    allLoss.append(loss.cpu().detach().numpy())
+                    ar_logits, _ = model.forward(X, testDayIdx, tgt_in)   # ignore CTC branch
+                    B_eval, T_dec, V = ar_logits.shape
 
-                    for iterIdx in range(logits.shape[0]):
-                        decodedSeq = torch.argmax(
-                            logits[iterIdx, : y_len[iterIdx] - 1, :],
-                            dim=-1,
-                        )
-                        decodedSeq = decodedSeq.cpu().detach().numpy()
-                        decodedSeq = np.array([i for i in decodedSeq if i != 0])
+                    loss_ce_val = loss_ce(
+                        ar_logits.reshape(B_eval * T_dec, V),
+                        tgt_out.reshape(B_eval * T_dec).long(),
+                    )
+                    allLoss.append(loss_ce_val.cpu().detach().numpy())
+                
+                    for iterIdx in range(B_eval):
+                        T_eff = (y_len[iterIdx] - 1).item()
+                        logits_seq = ar_logits[iterIdx, :T_eff, :]        # (T_eff, V)
+                        decoded = torch.argmax(logits_seq, dim=-1)        # (T_eff,)
+                        decoded = decoded.cpu().detach().numpy()
+                        decoded = np.array([i for i in decoded if i != 0])
 
                         trueSeq = np.array(
                             y[iterIdx][0 : y_len[iterIdx]].cpu().detach()
                         )
 
-
                         matcher = SequenceMatcher(
-                            a=trueSeq.tolist(), b=decodedSeq.tolist()
+                            a=trueSeq.tolist(), b=decoded.tolist()
                         )
                         total_edit_distance += matcher.distance()
                         total_seq_length += len(trueSeq)
+                # AR end  
+                    # for iterIdx in range(pred.shape[0]):
+                    #     decodedSeq = torch.argmax(
+                    #     torch.tensor(pred[iterIdx, 0 : adjustedLens[iterIdx], :]),
+                    #     dim=-1,
+                    # )
+                    # decodedSeq = torch.unique_consecutive(decodedSeq, dim=-1)
+                    # decodedSeq = decodedSeq.cpu().detach().numpy()
+                    # decodedSeq = np.array([i for i in decodedSeq if i != 0])
+
+                    # trueSeq = np.array(
+                    #     y[iterIdx][0 : y_len[iterIdx]].cpu().detach()
+                    # )
+
+                    # matcher = SequenceMatcher(
+                    #     a=trueSeq.tolist(), b=decodedSeq.tolist()
+                    # )
+                    # total_edit_distance += matcher.distance()
+                    # total_seq_length += len(trueSeq)
 
                 avgDayLoss = np.sum(allLoss) / len(testLoader)
                 cer = total_edit_distance / total_seq_length
 
+                train_loss = np.mean(windowed_train_losses)
+                windowed_train_losses.clear()
                 endTime = time.time()
                 print(
-                    f"batch {batch}, ce loss: {avgDayLoss:>7f}, cer: {cer:>7f}, time/batch: {(endTime - startTime)/100:>7.3f}"
+                    f"batch {batch}, train loss: {train_loss:>7f}, ctc loss: {avgDayLoss:>7f}, cer: {cer:>7f}, time/batch: {(endTime - startTime)/100:>7.3f}"
                 )
                 startTime = time.time()
 
@@ -290,7 +332,6 @@ def loadModel(modelDir, nInputLayers=24, device="cuda"):
         strideLen=args["strideLen"],
         kernelLen=args["kernelLen"],
         gaussianSmoothWidth=args["gaussianSmoothWidth"],
-        bidirectional=args["bidirectional"],
     ).to(device)
 
     model.load_state_dict(torch.load(modelWeightPath, map_location=device))
